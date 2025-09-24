@@ -50,6 +50,7 @@ type config struct {
 	telemetryPath        string
 	promslogConfig       promslog.Config
 	printVersion         bool
+	useJSONColumnType    bool
 }
 
 var (
@@ -175,6 +176,8 @@ func parseFlags() *config {
 	cfg.promslogConfig.Format = &promslog.Format{}
 	a.Flag("log.format", "Output format of log messages. One of: [logfmt, json]").
 		Envar("PROMBQ_LOG_FORMAT").Default("logfmt").SetValue(cfg.promslogConfig.Format)
+	a.Flag("use-json-column-type", "Use native JSON column type instead of STRING for tags column").
+		Envar("PROMBQ_USE_JSON_COLUMN_TYPE").Default("false").BoolVar(&cfg.useJSONColumnType)
 
 	_, err := a.Parse(os.Args[1:])
 
@@ -221,7 +224,8 @@ func buildClients(logger slog.Logger, cfg *config) ([]writer, []reader) {
 		cfg.googleProjectID,
 		cfg.googleAPIdatasetID,
 		cfg.googleAPItableID,
-		cfg.remoteTimeout)
+		cfg.remoteTimeout,
+		cfg.useJSONColumnType)
 	prometheus.MustRegister(c)
 	writers = append(writers, c)
 	readers = append(readers, c)

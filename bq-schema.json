@@ -6,7 +6,7 @@
       "type": "STRING"
     },
     {
-      "description": "Prometheus metrics labels stored as JSON string",
+      "description": "Prometheus metrics labels stored as JSON string (use JSON type for native JSON support)",
       "mode": "NULLABLE",
       "name": "tags",
       "type": "STRING"

@@ -6,10 +6,10 @@
       "type": "STRING"
     },
     {
-      "description": "Prometheus metrics labels stored as JSON string",
+      "description": "Prometheus metrics labels stored as native JSON",
       "mode": "NULLABLE",
       "name": "tags",
-      "type": "STRING"
+      "type": "JSON"
     },
     {
       "description": "Prometheus metrics timestamp",

@@ -42,6 +42,7 @@ type BigqueryClient struct {
 	datasetID          string
 	tableID            string
 	timeout            time.Duration
+	useJSONColumnType  bool
 	ignoredSamples     prometheus.Counter
 	recordsFetched     prometheus.Counter
 	batchWriteDuration prometheus.Histogram
@@ -50,7 +51,7 @@ type BigqueryClient struct {
 }
 
 // NewClient creates a new Client.
-func NewClient(logger *slog.Logger, googleAPIjsonkeypath, googleProjectID, googleAPIdatasetID, googleAPItableID string, remoteTimeout time.Duration) *BigqueryClient {
+func NewClient(logger *slog.Logger, googleAPIjsonkeypath, googleProjectID, googleAPIdatasetID, googleAPItableID string, remoteTimeout time.Duration, useJSONColumnType bool) *BigqueryClient {
 	ctx := context.Background()
 	if logger == nil {
 		logger = promslog.NewNopLogger()
@@ -88,11 +89,12 @@ func NewClient(logger *slog.Logger, googleAPIjsonkeypath, googleProjectID, googl
 	}
 
 	return &BigqueryClient{
-		logger:    logger,
-		client:    *c,
-		datasetID: googleAPIdatasetID,
-		tableID:   googleAPItableID,
-		timeout:   remoteTimeout,
+		logger:            logger,
+		client:            *c,
+		datasetID:         googleAPIdatasetID,
+		tableID:           googleAPItableID,
+		timeout:           remoteTimeout,
+		useJSONColumnType: useJSONColumnType,
 		ignoredSamples: prometheus.NewCounter(
 			prometheus.CounterOpts{
 				Name: "storage_bigquery_ignored_samples_total",
@@ -294,18 +296,35 @@ func (c *BigqueryClient) buildCommand(q *prompb.Query) (string, error) {
 		}
 
 		// Labels
-		switch m.Type {
-		case prompb.LabelMatcher_EQ:
-			matchers = append(matchers, fmt.Sprintf(`IFNULL(tags.%s, '""') = '"%s"'`, m.Name, m.Value))
-		case prompb.LabelMatcher_NEQ:
-			matchers = append(matchers, fmt.Sprintf(`IFNULL(tags.%s, '""') != '"%s"'`, m.Name, m.Value))
-		case prompb.LabelMatcher_RE:
-			matchers = append(matchers, fmt.Sprintf(`REGEXP_CONTAINS(IFNULL(tags.%s, '""'), r'"%s"')`, m.Name, m.Value))
-		case prompb.LabelMatcher_NRE:
-			matchers = append(matchers, fmt.Sprintf(`not REGEXP_CONTAINS(IFNULL(tags.%s, '""'), r'"%s"')`, m.Name, m.Value))
-		default:
-			return "", errors.Errorf("unknown match type %v", m.Type)
+		var labelQuery string
+		if c.useJSONColumnType {
+			switch m.Type {
+			case prompb.LabelMatcher_EQ:
+				labelQuery = fmt.Sprintf(`IFNULL(tags.%s, '""') = '"%s"'`, m.Name, m.Value)
+			case prompb.LabelMatcher_NEQ:
+				labelQuery = fmt.Sprintf(`IFNULL(tags.%s, '""') != '"%s"'`, m.Name, m.Value)
+			case prompb.LabelMatcher_RE:
+				labelQuery = fmt.Sprintf(`REGEXP_CONTAINS(IFNULL(tags.%s, '""'), r'"%s"')`, m.Name, m.Value)
+			case prompb.LabelMatcher_NRE:
+				labelQuery = fmt.Sprintf(`not REGEXP_CONTAINS(IFNULL(tags.%s, '""'), r'"%s"')`, m.Name, m.Value)
+			default:
+				return "", errors.Errorf("unknown match type %v", m.Type)
+			}
+		} else {
+			switch m.Type {
+			case prompb.LabelMatcher_EQ:
+				labelQuery = fmt.Sprintf(`IFNULL(JSON_EXTRACT(tags, '$.%s'), '""') = '"%s"'`, m.Name, m.Value)
+			case prompb.LabelMatcher_NEQ:
+				labelQuery = fmt.Sprintf(`IFNULL(JSON_EXTRACT(tags, '$.%s'), '""') != '"%s"'`, m.Name, m.Value)
+			case prompb.LabelMatcher_RE:
+				labelQuery = fmt.Sprintf(`REGEXP_CONTAINS(IFNULL(JSON_EXTRACT(tags, '$.%s'), '""'), r'"%s"')`, m.Name, m.Value)
+			case prompb.LabelMatcher_NRE:
+				labelQuery = fmt.Sprintf(`not REGEXP_CONTAINS(IFNULL(JSON_EXTRACT(tags, '$.%s'), '""'), r'"%s"')`, m.Name, m.Value)
+			default:
+				return "", errors.Errorf("unknown match type %v", m.Type)
+			}
 		}
+		matchers = append(matchers, labelQuery)
 	}
 	matchers = append(matchers, fmt.Sprintf("timestamp >= TIMESTAMP_MILLIS(%v)", q.StartTimestampMs))
 	matchers = append(matchers, fmt.Sprintf("timestamp <= TIMESTAMP_MILLIS(%v)", q.EndTimestampMs))
@@ -350,13 +369,23 @@ func mergeResult(tsMap map[model.Fingerprint]*prompb.TimeSeries, iter *bigquery.
 
 // rowToSample converts a BigQuery row to a sample and also processes the labels for later consumption
 func rowToSample(row map[string]bigquery.Value) (prompb.Sample, model.Metric, []*prompb.Label, error) {
-	var v interface{}
-	labelsJSON := row["tags"].(string)
-	err := json.Unmarshal([]byte(labelsJSON), &v)
-	if err != nil {
-		return prompb.Sample{}, nil, nil, err
+	var labels map[string]interface{}
+	
+	tagsValue := row["tags"]
+	switch v := tagsValue.(type) {
+	case string:
+		var parsed interface{}
+		err := json.Unmarshal([]byte(v), &parsed)
+		if err != nil {
+			return prompb.Sample{}, nil, nil, err
+		}
+		labels = parsed.(map[string]interface{})
+	case map[string]interface{}:
+		labels = v
+	default:
+		return prompb.Sample{}, nil, nil, fmt.Errorf("unexpected tags column type: %T", tagsValue)
 	}
-	labels := v.(map[string]interface{})
+	
 	labelPairs := make([]*prompb.Label, 0, len(labels))
 	metric := model.Metric{}
 	for name, value := range labels {
@@ -370,7 +399,6 @@ func rowToSample(row map[string]bigquery.Value) (prompb.Sample, model.Metric, []
 		Name:  model.MetricNameLabel,
 		Value: row["metricname"].(string),
 	})
-	// Make sure we sort the labels, so the test cases won't blow up
 	sort.Slice(labelPairs, func(i, j int) bool { return labelPairs[i].Name < labelPairs[j].Name })
 	metric[model.LabelName(model.MetricNameLabel)] = model.LabelValue(row["metricname"].(string))
 	return prompb.Sample{Timestamp: row["timestamp"].(int64), Value: row["value"].(float64)}, metric, labelPairs, nil
